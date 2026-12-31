@@ -1,0 +1,493 @@
+name: APK 2 RSDKv4+
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - .github/workflows/build-apk.yml
+
+env:
+  APP_NAME: "RSDKv4+"
+  APP_ID: "com.decomp.rsdkv4.plus"
+  UPSTREAM_SHA: "2484f81ea551dbf2d327bad306fb9c3f10e95e40"
+
+jobs:
+  apk:
+    runs-on: ubuntu-22.04
+    steps:
+      - name: Clonar repositorio com submodulos
+        run: |
+          git clone https://github.com/prodnw/rsdkv4-plus.git src
+          cd src
+          git checkout "$UPSTREAM_SHA"
+          git submodule update --init --recursive
+
+      - name: Baixar dependencias
+        working-directory: src/dependencies/android
+        run: |
+          get() { curl -fL --retry 3 "$1" -o p.tgz && mkdir "$2" && tar -xzf p.tgz -C "$2" --strip-components=1 && rm p.tgz; }
+          X=https://downloads.xiph.org/releases
+          get https://github.com/libsdl-org/SDL/releases/download/release-2.28.3/SDL2-2.28.3.tar.gz SDL
+          get https://github.com/nigels-com/glew/releases/download/glew-2.2.0/glew-2.2.0.tgz glew
+          get $X/ogg/libogg-1.3.5.tar.gz libogg
+          get $X/vorbis/libvorbis-1.3.7.tar.gz libvorbis
+          get $X/theora/libtheora-1.1.1.tar.gz libtheora
+          cp config_types.h libogg/include/ogg/config_types.h
+          cd ../../android/app/jni
+          ln -sfn ../../../dependencies/android/SDL SDL
+          ln -sfn ../../.. src
+
+      - name: Personalizar (icone verde, nome, ID)
+        working-directory: src/android/app
+        run: |
+          python3 -m pip install --quiet Pillow
+          python3 - <<'PY'
+          import os, re, glob, colorsys, pathlib
+          from PIL import Image
+
+          for f in glob.glob('src/main/res/mipmap-*/*.png'):
+              im = Image.open(f).convert('RGBA')
+              px = im.load()
+              for y in range(im.height):
+                  for x in range(im.width):
+                      r, g, b, a = px[x, y]
+                      h, l, s = colorsys.rgb_to_hls(r/255, g/255, b/255)
+                      if a and s > 0.05 and 180 <= h*360 <= 250:   # so os tons de azul
+                          r, g, b = colorsys.hls_to_rgb(120/360, l, s)
+                          px[x, y] = (round(r*255), round(g*255), round(b*255), a)
+              im.save(f)
+
+          def edit(path, old, new):
+              p = pathlib.Path(path)
+              text, n = re.subn(old, lambda m: new, p.read_text(), count=1)
+              assert n == 1, f'trecho nao encontrado em {path}: {old}'
+              p.write_text(text)
+
+          name = os.environ['APP_NAME'].replace('&', '&amp;').replace('<', '&lt;').replace("'", "\\'")
+          edit('src/main/res/values/strings.xml', r'<string name="app_name">.*?</string>',
+               f'<string name="app_name">{name}</string>')
+          edit('build.gradle', r'applicationId "com\.decomp\.rsdkv4\.plus"',
+               f'applicationId "{os.environ["APP_ID"]}"')
+          PY
+
+      # Mantem a engine v4+; so a abertura de arquivos passa a usar a pasta escolhida (SAF),
+      # como no port Android de github.com/RSDKModding/RSDKv5-Decompilation
+      - name: Escolha de pasta (SAF)
+        working-directory: src
+        run: |
+          cat > RSDKv4/SafFS.hpp <<'FIM'
+          // Acesso a arquivos pela pasta escolhida pelo usuario (Storage Access Framework).
+          // Mesma ideia do port Android do RSDKv5-Decompilation: o Java abre o documento e
+          // a engine recebe um descritor de arquivo comum. Caminhos SAF comecam com "/saf".
+          #ifndef SAFFS_H
+          #define SAFFS_H
+
+          #include <stdio.h>
+          #include <filesystem>
+          #include <string>
+          #include <vector>
+
+          extern "C" FILE *SafOpen(const char *path, const char *mode);
+
+          namespace saf
+          {
+          namespace stdfs = std::__fs::filesystem;
+          using path             = stdfs::path;
+          using filesystem_error = stdfs::filesystem_error;
+
+          struct directory_entry {
+              stdfs::path file;
+              bool isDir;
+
+              const stdfs::path &path() const { return file; }
+              bool is_directory() const { return isDir; }
+              bool is_regular_file() const { return !isDir; }
+          };
+
+          class directory_iterator
+          {
+          public:
+              explicit directory_iterator(const stdfs::path &dir, bool recursive = false);
+              std::vector<directory_entry>::iterator begin() { return entries.begin(); }
+              std::vector<directory_entry>::iterator end() { return entries.end(); }
+
+          private:
+              std::vector<directory_entry> entries;
+          };
+
+          class recursive_directory_iterator : public directory_iterator
+          {
+          public:
+              explicit recursive_directory_iterator(const stdfs::path &dir) : directory_iterator(dir, true) {}
+          };
+
+          bool exists(const stdfs::path &p);
+          bool is_directory(const stdfs::path &p);
+          inline stdfs::path current_path() { return "/saf"; }
+          } // namespace saf
+
+          #endif
+          FIM
+
+          cat > RSDKv4/SafFS.cpp <<'FIM'
+          #ifdef __ANDROID__
+          #include "SafFS.hpp"
+
+          #include <jni.h>
+          #include <string.h>
+          #include <unistd.h>
+
+          extern "C" void *SDL_AndroidGetJNIEnv(void);
+          extern "C" void *SDL_AndroidGetActivity(void);
+
+          namespace
+          {
+          struct Bridge {
+              jclass cls;
+              jmethodID open, list, type;
+
+              explicit Bridge(JNIEnv *env)
+              {
+                  jobject activity = (jobject)SDL_AndroidGetActivity();
+                  jclass local     = env->GetObjectClass(activity);
+                  cls              = (jclass)env->NewGlobalRef(local);
+                  open             = env->GetStaticMethodID(cls, "safOpen", "([B[B)I");
+                  list             = env->GetStaticMethodID(cls, "safList", "([BZ)[B");
+                  type             = env->GetStaticMethodID(cls, "safType", "([B)I");
+                  env->DeleteLocalRef(local);
+                  env->DeleteLocalRef(activity);
+              }
+          };
+
+          const Bridge &bridge(JNIEnv *env)
+          {
+              static Bridge instance(env);
+              return instance;
+          }
+
+          jbyteArray toBytes(JNIEnv *env, const char *str)
+          {
+              jsize len        = (jsize)strlen(str);
+              jbyteArray array = env->NewByteArray(len);
+              env->SetByteArrayRegion(array, 0, len, (const jbyte *)str);
+              return array;
+          }
+
+          bool failed(JNIEnv *env)
+          {
+              if (!env->ExceptionCheck())
+                  return false;
+              env->ExceptionDescribe();
+              env->ExceptionClear();
+              return true;
+          }
+
+          // 0 = nao existe, 1 = arquivo, 2 = pasta
+          int typeOf(const char *path)
+          {
+              JNIEnv *env      = (JNIEnv *)SDL_AndroidGetJNIEnv();
+              const Bridge &b  = bridge(env);
+              jbyteArray jpath = toBytes(env, path);
+              int type         = env->CallStaticIntMethod(b.cls, b.type, jpath);
+              if (failed(env))
+                  type = 0;
+              env->DeleteLocalRef(jpath);
+              return type;
+          }
+          } // namespace
+
+          extern "C" FILE *SafOpen(const char *path, const char *mode)
+          {
+              JNIEnv *env      = (JNIEnv *)SDL_AndroidGetJNIEnv();
+              const Bridge &b  = bridge(env);
+              jbyteArray jpath = toBytes(env, path);
+              jbyteArray jmode = toBytes(env, mode);
+              int fd           = env->CallStaticIntMethod(b.cls, b.open, jpath, jmode);
+              if (failed(env))
+                  fd = -1;
+              env->DeleteLocalRef(jpath);
+              env->DeleteLocalRef(jmode);
+              if (fd < 0)
+                  return NULL;
+
+              FILE *file = fdopen(fd, mode);
+              if (!file)
+                  close(fd);
+              return file;
+          }
+
+          namespace saf
+          {
+          directory_iterator::directory_iterator(const stdfs::path &dir, bool recursive)
+          {
+              JNIEnv *env      = (JNIEnv *)SDL_AndroidGetJNIEnv();
+              const Bridge &b  = bridge(env);
+              std::string base = dir.string();
+              jbyteArray jpath = toBytes(env, base.c_str());
+              jbyteArray jlist = (jbyteArray)env->CallStaticObjectMethod(b.cls, b.list, jpath, (jboolean)recursive);
+              std::string list;
+              if (!failed(env) && jlist) {
+                  list.resize(env->GetArrayLength(jlist));
+                  if (!list.empty())
+                      env->GetByteArrayRegion(jlist, 0, (jsize)list.size(), (jbyte *)&list[0]);
+              }
+              if (jlist)
+                  env->DeleteLocalRef(jlist);
+              env->DeleteLocalRef(jpath);
+
+              // cada linha: 'd' ou 'f' + caminho relativo
+              for (size_t pos = 0; pos < list.size();) {
+                  size_t end = list.find('\n', pos);
+                  if (end == std::string::npos)
+                      end = list.size();
+                  if (end > pos + 1)
+                      entries.push_back({ stdfs::path(base + "/" + list.substr(pos + 1, end - pos - 1)), list[pos] == 'd' });
+                  pos = end + 1;
+              }
+          }
+
+          bool exists(const stdfs::path &p) { return typeOf(p.string().c_str()) != 0; }
+          bool is_directory(const stdfs::path &p) { return typeOf(p.string().c_str()) == 2; }
+          } // namespace saf
+          #endif
+          FIM
+
+          cat > android/app/src/main/java/com/decomp/rsdkv4/Saf.java <<'FIM'
+          package com.decomp.rsdkv4;
+
+          import android.content.ContentResolver;
+          import android.content.Context;
+          import android.content.UriPermission;
+          import android.database.Cursor;
+          import android.net.Uri;
+          import android.os.ParcelFileDescriptor;
+          import android.provider.DocumentsContract;
+          import android.provider.DocumentsContract.Document;
+          import android.util.Log;
+
+          import java.util.HashMap;
+          import java.util.Locale;
+          import java.util.Map;
+
+          /** Arquivos da pasta escolhida pelo usuario, sem permissao de armazenamento. */
+          final class Saf {
+              static final String ROOT = "/saf";
+              private static final String TAG = "RSDKv4-SAF";
+              private static final String PREFS = "saf";
+              private static final String KEY_TREE = "tree";
+
+              private static final class Entry {
+                  final String id;
+                  final String name;
+                  final boolean dir;
+                  // filhos por nome exato e em minusculas; null = ainda nao listado
+                  Map<String, Entry> exact, lower;
+
+                  Entry(String id, String name, boolean dir) {
+                      this.id = id;
+                      this.name = name;
+                      this.dir = dir;
+                  }
+
+                  void add(Entry child) {
+                      exact.put(child.name, child);
+                      String key = child.name.toLowerCase(Locale.ROOT);
+                      if (!lower.containsKey(key))
+                          lower.put(key, child);
+                  }
+              }
+
+              private static ContentResolver resolver;
+              private static Uri tree;
+              private static Entry root;
+              private static volatile boolean stale;
+
+              private Saf() {}
+
+              static Uri savedTree(Context context) {
+                  String saved = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).getString(KEY_TREE, null);
+                  return saved == null ? null : Uri.parse(saved);
+              }
+
+              static void saveTree(Context context, Uri uri) {
+                  context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit().putString(KEY_TREE, uri.toString()).commit();
+              }
+
+              /** Abre a pasta salva. Falso se ainda nao ha pasta ou se o acesso foi perdido. */
+              static synchronized boolean init(Context context) {
+                  Uri uri = savedTree(context);
+                  if (uri == null)
+                      return false;
+
+                  ContentResolver cr = context.getApplicationContext().getContentResolver();
+                  boolean granted = false;
+                  for (UriPermission p : cr.getPersistedUriPermissions())
+                      granted |= p.getUri().equals(uri) && p.isReadPermission() && p.isWritePermission();
+                  if (!granted)
+                      return false;
+
+                  String id = DocumentsContract.getTreeDocumentId(uri);
+                  try (Cursor c = cr.query(DocumentsContract.buildDocumentUriUsingTree(uri, id),
+                          new String[] { Document.COLUMN_DOCUMENT_ID }, null, null, null)) {
+                      if (c == null || !c.moveToFirst())
+                          return false;
+                  } catch (Exception e) {
+                      Log.w(TAG, "Pasta inacessivel: " + uri, e);
+                      return false;
+                  }
+
+                  resolver = cr;
+                  tree = uri;
+                  root = new Entry(id, "", true);
+                  return true;
+              }
+
+              /** Relista as pastas no proximo acesso (arquivos podem ter mudado fora do app). */
+              static void invalidate() {
+                  stale = true;
+              }
+
+              private static Uri uriOf(Entry e) {
+                  return DocumentsContract.buildDocumentUriUsingTree(tree, e.id);
+              }
+
+              private static void load(Entry dir) {
+                  if (dir.exact != null)
+                      return;
+                  dir.exact = new HashMap<>();
+                  dir.lower = new HashMap<>();
+                  try (Cursor c = resolver.query(DocumentsContract.buildChildDocumentsUriUsingTree(tree, dir.id),
+                          new String[] { Document.COLUMN_DOCUMENT_ID, Document.COLUMN_DISPLAY_NAME, Document.COLUMN_MIME_TYPE },
+                          null, null, null)) {
+                      while (c != null && c.moveToNext())
+                          dir.add(new Entry(c.getString(0), c.getString(1), Document.MIME_TYPE_DIR.equals(c.getString(2))));
+                  } catch (Exception e) {
+                      Log.w(TAG, "Falha ao listar " + dir.id, e);
+                      dir.exact = dir.lower = null;
+                      throw e;
+                  }
+              }
+
+              private static String[] split(String path) {
+                  return path.substring(ROOT.length()).split("/");
+              }
+
+              private static Entry child(Entry dir, String name) {
+                  load(dir);
+                  Entry e = dir.exact.get(name);
+                  return e != null ? e : dir.lower.get(name.toLowerCase(Locale.ROOT));
+              }
+
+              private static Entry create(Entry dir, String name, boolean isDir) throws Exception {
+                  Uri uri = DocumentsContract.createDocument(resolver, uriOf(dir),
+                          isDir ? Document.MIME_TYPE_DIR : "application/octet-stream", name);
+                  if (uri == null)
+                      return null;
+                  Entry e = new Entry(DocumentsContract.getDocumentId(uri), name, isDir);
+                  dir.add(e);
+                  return e;
+              }
+
+              /** Procura sem diferenciar maiusculas; com create, cria o arquivo e as pastas que faltam. */
+              private static Entry find(String path, boolean create) throws Exception {
+                  if (root == null)
+                      return null;
+                  if (stale) {
+                      stale = false;
+                      root = new Entry(root.id, "", true);
+                  }
+                  Entry e = root;
+                  String[] parts = split(path);
+                  for (int i = 0; i < parts.length; ++i) {
+                      if (parts[i].isEmpty() || parts[i].equals("."))
+                          continue;
+                      if (!e.dir)
+                          return null;
+                      Entry next = child(e, parts[i]);
+                      if (next == null && create)
+                          next = create(e, parts[i], i < parts.length - 1);
+                      if (next == null)
+                          return null;
+                      e = next;
+                  }
+                  return e;
+              }
+
+              /** Devolve um descritor de arquivo que passa a ser da engine, ou -1. */
+              static synchronized int open(String path, String mode) {
+                  boolean read = mode.startsWith("r");
+                  String safMode = read ? "r" : mode.startsWith("a") ? "wa" : "wt";
+                  // segunda tentativa: o arquivo pode ter sido apagado ou recriado fora do app
+                  for (int attempt = 0; attempt < 2; ++attempt) {
+                      try {
+                          Entry e = find(path, !read);
+                          if (e == null || e.dir)
+                              return -1;
+                          ParcelFileDescriptor pfd = resolver.openFileDescriptor(uriOf(e), safMode);
+                          return pfd == null ? -1 : pfd.detachFd();
+                      } catch (Exception ex) {
+                          Log.w(TAG, "Falha ao abrir " + path + " (" + mode + ")", ex);
+                          stale = true;
+                      }
+                  }
+                  return -1;
+              }
+
+              /** 0 = nao existe, 1 = arquivo, 2 = pasta. */
+              static synchronized int type(String path) {
+                  try {
+                      Entry e = find(path, false);
+                      return e == null ? 0 : e.dir ? 2 : 1;
+                  } catch (Exception ex) {
+                      return 0;
+                  }
+              }
+
+              /** Uma linha por item: 'd' ou 'f' seguido do caminho relativo. */
+              static synchronized String list(String path, boolean recursive) {
+                  StringBuilder out = new StringBuilder();
+                  try {
+                      Entry e = find(path, false);
+                      if (e != null && e.dir)
+                          list(e, "", recursive, out);
+                  } catch (Exception ex) {
+                      Log.w(TAG, "Falha ao listar " + path, ex);
+                  }
+                  return out.toString();
+              }
+
+              private static void list(Entry dir, String prefix, boolean recursive, StringBuilder out) {
+                  load(dir);
+                  for (Entry e : dir.exact.values()) {
+                      out.append(e.dir ? 'd' : 'f').append(prefix).append(e.name).append('\n');
+                      if (e.dir && recursive)
+                          list(e, prefix + e.name + "/", true, out);
+                  }
+              }
+          }
+          FIM
+
+          cat > android/app/src/main/java/com/decomp/rsdkv4/RSDKv4.java <<'FIM'
+          package com.decomp.rsdkv4;
+
+          import android.content.Intent;
+          import android.os.Bundle;
+          import android.os.ParcelFileDescriptor;
+          import android.util.Log;
+
+          import java.io.IOException;
+          import java.nio.charset.StandardCharsets;
+
+          import org.libsdl.app.*;
+
+
+          public class RSDKv4 extends SDLActivity {
+              static boolean running = false;
+              private boolean missingFolder = false;
+
+              @Override
+              protected void onCreate(Bundle savedInstanceState) {
+                  missingFolder = !Saf.init(this);
+                  super.onCreate(savedInstanceState);
+                  if (missingFolder) {
+                
